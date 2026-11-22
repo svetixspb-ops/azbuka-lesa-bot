@@ -340,12 +340,19 @@ def _record_request_item(sid: str, it: dict[str, Any]) -> None:
     записаны» — записывать было нечего, товар каталога к позиции не привязан. Менеджеру
     важно видеть сам запрос: он подберёт замену сам.
     """
-    qty = catalog._to_num(it.get("quantity_pieces")) or catalog._to_num(it.get("packs"))
+    pcs = catalog._to_num(it.get("quantity_pieces"))
+    pk = catalog._to_num(it.get("packs"))
+    qty = pcs or pk
     prev = ORDER[sid].get(_request_key(it)) or {}
+    # Единица измерения: «шесть пачек» — это НЕ шесть штук. Товара в каталоге нет, сколько
+    # штук в упаковке — неизвестно, поэтому менеджеру отдаём ровно то, что сказал клиент.
+    # До 22.11.2026 здесь жёстко стояло «шт», и «6 упаковок евровагонки» уходило в заявку
+    # как «6 шт» — расхождение в десять раз по объёму.
+    unit = "уп" if (pk and not pcs) else (prev.get("unit") if not qty else "шт")
     ORDER[sid][_request_key(it)] = {
         "pieces": None, "unit_vol": None, "length_m": None,
         "total": 0, "how": None, "ref": _request_ref(it),
-        "n": int(qty) if qty else prev.get("n"), "unit": "шт",
+        "n": int(qty) if qty else prev.get("n"), "unit": unit or "шт",
         "estimate": True, "request_only": True,
     }
 
