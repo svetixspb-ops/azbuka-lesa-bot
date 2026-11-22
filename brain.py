@@ -1035,16 +1035,36 @@ _GRADE_TOKENS = {"А", "Б", "АБ", "АВ", "АВС", "В", "ВС", "С", "Б/�
 _NAME_GRADE_RE = re.compile(r"СОРТ\s+([А-Я/]+)")
 
 
+# Сорта пиломатериала — латинские AB / BC / ABC, но в каталоге они записаны кириллическими
+# двойниками: «АВ», «ВС», «АВС». Клиент произносит их по-русски — «а-бэ», «бэ-цэ», — и
+# распознавание честно пишет «АБ», «БЦ», «БС». Сравнение шло посимвольно, поэтому услышанное
+# «АБ» никогда не совпадало с каталожным «АВ», и Вера выдавала абсурд: «сорта АВ нет, есть
+# в наличии АВ и ВС» (слева — услышанный токен, справа — каталожный, вслух звучат одинаково).
+# Баг Артёма 21.11.2026: 28х145х3000 сорт АВ и 20х95х3000 сорт ВС — оба в наличии, оба
+# «отсутствовали». Приводим обе стороны сравнения к каталожному виду.
+_GRADE_HOMOGLYPHS = str.maketrans({"A": "А", "B": "В", "C": "С", "E": "Е", "K": "К",
+                                   "M": "М", "H": "Н", "O": "О", "P": "Р", "T": "Т", "X": "Х"})
+# Только многобуквенные сочетания: одиночные «А», «Б», «В», «С», «Э» — самостоятельные сорта
+# каталога (вагонка сорт Б), трогать их нельзя.
+_GRADE_SPOKEN = {"АБ": "АВ", "БЦ": "ВС", "БС": "ВС", "АБЦ": "АВС", "АБС": "АВС"}
+
+
+def _canon_grade(s: str) -> str:
+    """Каталожный вид сорта: убрать разделители, латиницу-двойники и произносимые формы."""
+    g = re.sub(r"[\s./\-]+", "", (s or "")).upper().translate(_GRADE_HOMOGLYPHS)
+    return _GRADE_SPOKEN.get(g, g)
+
+
 def _product_grade(p: dict[str, Any]) -> str:
     """Сорт товара: сперва поле `sort` (вагонка и т.п.), а если пусто — токен «сорт X» из
     названия (рейка/доска — у них сорт зашит в текст, поле sort всегда NULL, баг Артёма 23.09:
     Вера считала, что у рейки/доски сорта нет вообще, и игнорировала явно названный клиентом)."""
     s = (p.get("sort") or "").strip().upper()
     if s:
-        return s
+        return _canon_grade(s)
     m = _NAME_GRADE_RE.search((p.get("name") or "").upper())
     if m and m.group(1) in _GRADE_TOKENS:
-        return m.group(1)
+        return _canon_grade(m.group(1))
     return ""
 
 
@@ -1055,7 +1075,7 @@ def _grade_filter(it: dict[str, Any], products: list[dict[str, Any]]) -> list[di
     Сам факт несовпадения при этом НЕ теряется: его отмечает _mark_grade_mismatch, и
     Вера обязана проговорить альтернативу вслух (см. ниже).
     """
-    g = (it.get("grade") or "").strip().upper()
+    g = _canon_grade(it.get("grade") or "")
     if not g:
         return products
     matched = [p for p in products if _product_grade(p) == g]
@@ -1077,7 +1097,9 @@ def _mark_grade_mismatch(it: dict[str, Any], products: list[dict[str, Any]]) -> 
     """
     it.pop("grade_missing", None)
     it.pop("grades_available", None)
-    g = (it.get("grade") or "").strip().upper()
+    # Сравниваем в каталожном виде (см. _canon_grade): услышанное «АБ» — это каталожное «АВ»,
+    # и объявлять его отсутствующим, перечисляя рядом то же самое, нельзя.
+    g = _canon_grade(it.get("grade") or "")
     if not (g and products):
         return
     found = {_product_grade(p) for p in products}
