@@ -904,6 +904,40 @@ def _callback_promise(now: datetime | None = None) -> str:
     return "менеджер перезвонит в ближайший рабочий день"
 
 
+def _today_block(now: datetime | None = None) -> str:
+    """Какой сегодня день и открыт ли склад СЕЙЧАС — считает код, не нейросеть.
+
+    Зачем: системный промпт статичен, даты в нём нет, и модель не знает, какой
+    сегодня день. В выходной 21–22.11.2026 клиентка Гуля спросила «сегодня работает
+    магазин, ой база» — Вера ответила «сегодня работает, с девяти до восемнадцати»,
+    хотя в зимнем режиме и суббота, и воскресенье выходные (скрин Артёма от 22.11).
+    График в промпте был верный, не хватало только «сегодня = выходной». Откат:
+    убрать второй system-блок в сборке msgs.
+    """
+    now = now or datetime.now(_MSK)
+    today = _WORK_HOURS.get(now.weekday())
+    date_s = (f"{_WEEKDAYS_RU[now.weekday()]}, {now.day} {_MONTHS_RU[now.month - 1]} "
+              f"{now.year} года, {now.strftime('%H:%M')} МСК")
+    if today is None:
+        state = f"Склад СЕГОДНЯ НЕ РАБОТАЕТ: {_WEEKDAYS_RU[now.weekday()]} — выходной."
+    elif now.hour < today[0]:
+        state = f"Склад сегодня работает, но пока закрыт — откроется в {today[0]}:00."
+    elif now.hour >= today[1]:
+        state = f"Склад сегодня уже закрылся — работал до {today[1]}:00."
+    else:
+        state = f"Склад СЕЙЧАС ОТКРЫТ, работает до {today[1]}:00."
+    nxt = ""
+    for i in range(1, 8):
+        d = (now.weekday() + i) % 7
+        if _WORK_HOURS.get(d):
+            nxt = (" Ближайший рабочий день — завтра."
+                   if i == 1 else f" Ближайший рабочий день — {_WEEKDAYS_RU[d]}.")
+            break
+    return (f"СЕГОДНЯ: {date_s}. {state}{nxt} "
+            "На вопрос «работаете ли сегодня / сейчас открыто» отвечай по этой строке, "
+            "а не по общему графику, и никогда не угадывай день недели сама.")
+
+
 def _asks_operator(text: str) -> bool:
     return bool(_OPERATOR_RE.search(text or ""))
 
@@ -2053,7 +2087,10 @@ async def build_reply(session_id: str, transcript: str) -> str:
         # Детерминированный ответ по доставке — нейросеть не вызываем.
         answer = direct_reply
     else:
-        msgs = [{"role": "system", "content": prompts.SYSTEM_PROMPT}]
+        # Второй system-блок — динамический: дата, день недели и открыт ли склад сейчас.
+        # Отдельным сообщением, чтобы не ломать кэш префикса на большом SYSTEM_PROMPT.
+        msgs = [{"role": "system", "content": prompts.SYSTEM_PROMPT},
+                {"role": "system", "content": _today_block()}]
         msgs += HISTORY[sid][-HISTORY_MAX:]
         msgs.append({"role": "user", "content": transcript + "\n\n" + context_block})
         answer = await llm.chat(msgs, temperature=0.3, max_tokens=110)
