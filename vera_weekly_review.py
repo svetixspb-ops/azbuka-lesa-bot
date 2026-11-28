@@ -63,6 +63,14 @@ WEEKLY_PROMPT = """Ты — аналитик качества голосовог
 Без воды, без похвалы, без выдуманных проблем. Если звонков за неделю почти не было —
 скажи это прямо и не растягивай отчёт.
 
+ВАЖНО про уже выкаченные правки. Ниже — правки, выкаченные в этот же период, с датами.
+Звонок, который был ДО правки, её проблему уже не доказывает: если причина закрыта правкой
+из списка — так и скажи («закрыто правкой от такого-то числа») и в «ОДНУ ПРАВКУ НА НЕДЕЛЮ»
+её не предлагай. Советовать то, что уже сделано, — худшая ошибка этого отчёта.
+
+ПРАВКИ, ВЫКАЧЕННЫЕ ЗА ЭТОТ ЖЕ ПЕРИОД:
+{shipped}
+
 ЦИФРЫ:
 {stats}
 
@@ -193,8 +201,28 @@ def collect(last_day: datetime.date) -> tuple[str, str, dict]:
     return stats, dialogs, meta
 
 
-async def analyse(stats: str, dialogs: str) -> str:
-    prompt = WEEKLY_PROMPT.format(stats=stats, dialogs=dialogs[-60000:])
+def _shipped(period: list[datetime.date]) -> str:
+    """Правки Веры, выкаченные за тот же период, — из истории git с датами и временем.
+
+    Без этого блока разбор не знает, что мы успели починить, и рекомендует сделанное:
+    отчёт за 16–22.11.2026 главной правкой назвал тупик по сорту (БЦ/АБ), хотя
+    сопоставление услышанных сортов с каталожными выкатили 22.11 в 01:02, а все звонки
+    с этим промахом были 19.11. Света потратила время на разбор уже закрытой причины.
+    """
+    since = period[0].isoformat()
+    until = (period[-1] + datetime.timedelta(days=1)).isoformat()
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(ROOT), "log", f"--since={since}", f"--until={until}",
+             "--date=format:%d.%m %H:%M", "--pretty=%ad — %s"],
+            capture_output=True, text=True, timeout=20).stdout.strip()
+    except Exception as e:                      # git может быть недоступен — отчёт важнее
+        return f"(историю правок получить не удалось: {e})"
+    return out or "(за этот период правок не выкатывали)"
+
+
+async def analyse(stats: str, dialogs: str, shipped: str) -> str:
+    prompt = WEEKLY_PROMPT.format(stats=stats, dialogs=dialogs[-60000:], shipped=shipped)
     try:
         return (await llm.chat([{"role": "user", "content": prompt}],
                                temperature=0.3, max_tokens=1100)).strip()
@@ -247,7 +275,8 @@ async def main() -> None:
     last_day = (datetime.date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1
                 else (datetime.datetime.now(MSK) - datetime.timedelta(days=1)).date())
     stats, dialogs, meta = collect(last_day)
-    review = clean(await analyse(stats, dialogs))
+    shipped = _shipped(meta["period"])
+    review = clean(await analyse(stats, dialogs, shipped))
 
     p = meta["period"]
     head = f"✨ Вера · разбор недели {p[0].strftime('%d.%m')}—{p[-1].strftime('%d.%m.%Y')}"
@@ -256,6 +285,7 @@ async def main() -> None:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     report = REPORT_DIR / f"REVIEW-{p[-1].isoformat()}.md"
     report.write_text(f"# {head}\n\n## Цифры\n\n{stats}\n\n## Разбор модели\n\n{review}\n\n"
+                      f"## Правки за период\n\n{shipped}\n\n"
                       f"## Расшифровки\n\n```\n{dialogs}\n```\n", encoding="utf-8")
 
     # Получателей берём отсюда, а не из dd._recipients: дайджест ходит по ADMIN_IDS

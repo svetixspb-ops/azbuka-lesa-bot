@@ -129,6 +129,18 @@ LENGTH_PENDING: dict[str, dict[str, Any]] = {}
 # Аксессуары, по которым уже уточняли вариант (цвет/объём/модель): спрашиваем ОДИН раз,
 # иначе на уточнении клиента можно зациклиться.
 VARIANT_ASKED: dict[str, set[str]] = defaultdict(set)
+# Позиции «со слов клиента» (товара такого в каталоге нет), по которым Вера уже сказала
+# «записала», и сколько раз за звонок она спрашивала по ним длину. Звонок 28.11.2026
+# (брус 140 на 146): три реплики подряд получили слово в слово «Записала — брус клееный,
+# 140 на 146», длину клиент назвал внутри фразы о размере, Вера её не услышала, и заявка
+# ушла без длины. Теперь повтор формулируется иначе, а длину спрашиваем до ДВУХ раз за
+# звонок — но никогда два вопроса подряд (звонок 18.10.2026: повтор одного вопроса
+# читается как «меня не слышат», клиент трижды попросил оператора и ушёл).
+REQUEST_SAID: dict[str, set[str]] = defaultdict(set)
+REQUEST_LEN_ASKS: dict[str, int] = defaultdict(int)
+# Позиции, по которым уже назвали ближайший каталожный размер, — оговорка «точного такого
+# нет» звучит один раз на позицию, а не в каждой реплике.
+NEAR_SIZE_SAID: dict[str, set[str]] = defaultdict(set)
 
 # Имя клиента и номер, с которого он звонит — для заявки менеджеру (просьба Артёма
 # 09.10.2026: «должно приходить имя, телефон, с которого человек звонил, и кратко
@@ -219,6 +231,9 @@ def reset(session_id: str) -> None:
     LENGTH_ASKED.pop(sid, None)
     LENGTH_PENDING.pop(sid, None)
     VARIANT_ASKED.pop(sid, None)
+    REQUEST_SAID.pop(sid, None)
+    REQUEST_LEN_ASKS.pop(sid, None)
+    NEAR_SIZE_SAID.pop(sid, None)
     OPERATOR_ASKED.pop(sid, None)
     MANAGER_REQUEST.pop(sid, None)
     OPERATOR_ACKED.discard(sid)
@@ -1243,6 +1258,22 @@ def _price_phrase(p: dict[str, Any]) -> str:
     return f"{_rubles(int(p['price']))} за {unit}"
 
 
+def _per_unit_tail(n: Any, unit: Any, price: Any) -> str:
+    """Хвост «— по 882 рубля за штуку» к итоговой сумме по позиции.
+
+    Звонки 25.11 и 27.11.2026: на «Цена» Вера называла ТОЛЬКО итог — «6 174 рубля» за
+    7 листов ОСБ, «5 160 рублей» за 60 реек. На слух это читается как цена за штуку, и
+    клиент приезжает с другим ожиданием. Называем обе цифры: итог и цену за единицу.
+    Для одной штуки хвост не нужен — там итог и есть цена за штуку.
+    """
+    n = catalog._to_num(n) or 0
+    price = catalog._to_num(price) or 0
+    if n < 2 or not price:
+        return ""
+    word = "упаковку" if unit == "уп" else "штуку"
+    return f" — по {_rubles(int(price))} за {word}"
+
+
 def _distinct_types(products: list[dict[str, Any]]) -> set[str]:
     return {_type_word(p).lower() for p in products}
 
@@ -1409,6 +1440,48 @@ def _nearest_alt(it: dict[str, Any], pool: list[dict[str, Any]]) -> dict[str, An
     return sorted(pool, key=key)[0]
 
 
+def _nearest_in_catalog(it: dict[str, Any], products: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Ближайший по размеру товар ТОГО ЖЕ типа во всём каталоге, а не только в выборке поиска.
+
+    Пул берём широкий (search_loose, limit=80), чтобы РАНЖИРОВАТЬ по близости размера, а не
+    по остатку: с маленьким limit ближайший размер мог не попасть в выборку и Вера уводила
+    клиента на дальний (45×145 → 50×150).
+    """
+    text = (it.get("text") or "").lower()
+    type_tok = text.split()[0] if text else ""
+    pool = list(products)
+    pool += catalog.search_loose(it.get("text") or "", limit=80)
+    seen: set = set()
+    pool = [p for p in pool if not (p.get("id") in seen or seen.add(p.get("id")))]
+    if type_tok:
+        same_type = [p for p in pool if type_tok[:4] in (p.get("name") or "").lower()]
+        pool = same_type or pool
+    pool = _grade_filter(it, pool)  # уважать названный сорт (А/В) в подборе замены
+    return _nearest_alt(it, pool)
+
+
+def _near_size_note(sid: str, it: dict[str, Any]) -> str:
+    """Оговорка «точного такого размера в каталоге нет» к записи позиции со слов клиента.
+
+    Звонок 28.11.2026 (брус клееный 140 на 146): такого размера нет — есть 140×140, — но
+    Вера трижды подтвердила «Записала — 140 на 146», и клиент ушёл уверенный, что заказал
+    свой размер. Заявку по-прежнему пишем ЕГО словами (размер клиента не подменяется
+    каталожным, правка 10.11.2026), но вслух больше не делаем вид, что размер наш.
+
+    КАТАЛОЖНУЮ ЗАМЕНУ здесь НЕ называем и наличие не сверяем: по умолчанию Вера принимает
+    заявку, а не отказывает по наличию (разворот Артёма 22.09.2026). Ближайший размер она
+    предлагает только когда клиент САМ спросил про наличие или цену — ветка ниже.
+    Оговорка звучит один раз на позицию, иначе повторяется в каждой реплике.
+    """
+    if not (it.get("thickness_mm") or it.get("width_mm") or it.get("diameter_mm")):
+        return ""   # размер клиент не называл — нечего и оговаривать
+    key = _request_key(it)
+    if key in NEAR_SIZE_SAID[sid]:
+        return ""
+    NEAR_SIZE_SAID[sid].add(key)
+    return " Точно такого размера у меня в каталоге нет — менеджер подберёт и подтвердит."
+
+
 # Взаимоисключающие профили одного товара: назвал один — товар с другим НЕ подходит.
 # Звонок Артёма 09.10.2026: клиент трижды сказал «планкен скошенный», но «скошен»/«прям»
 # не были исполнениями из _DESC_WORDS, конфликта не возникало — и _continues_locked
@@ -1502,7 +1575,10 @@ def _present(sid: str, it: dict[str, Any], p: dict[str, Any],
             qty_phrase = f"{tot['n']} {packs_w} ({_shtuk(tot['pieces'])})"
         else:
             qty_phrase = _shtuk(tot["n"])
-        price_part = f", {_rubles(tot['total'])}" if asked_price else ""
+        price_part = ""
+        if asked_price:
+            price_part = (f", {_rubles(tot['total'])}"
+                          f"{_per_unit_tail(tot['n'], tot['unit'], tot.get('price'))}")
         return f"Записала: {ref} — {qty_phrase}{price_part}.{_intro_once(sid)} Что-то ещё?"
     if short:
         # По умолчанию (наличие не спросили) — не сверяемся с остатком вслух, просто фиксируем.
@@ -1534,7 +1610,8 @@ def _recorded_price_reply(sid: str) -> str | None:
         qty_phrase = f"{rec['n']} {_plural(rec['n'], 'упаковка', 'упаковки', 'упаковок')}"
     else:
         qty_phrase = _shtuk(rec["n"])
-    return f"{rec['ref']} — {qty_phrase}, {_rubles(rec['total'])}. Что-то ещё?"
+    tail = _per_unit_tail(rec.get("n"), rec.get("unit"), p.get("price"))
+    return f"{rec['ref']} — {qty_phrase}, {_rubles(rec['total'])}{tail}. Что-то ещё?"
 
 
 _AVAIL_UNKNOWN_PHRASE = ("Я цифровой сотрудник, у меня данные на утро — возможно, за сегодня что-то "
@@ -1707,13 +1784,21 @@ def _product_reply(sid: str, per_item: list[tuple[dict[str, Any], list[dict[str,
             # клиента в заявке остаться ДОЛЖЕН: раньше Вера говорила «записала», а менеджеру
             # уходило «позиции не записаны» (звонок 11.10.2026 про вагонку 14х120).
             _record_request_item(sid, it)
-            # Длину спрашиваем ОДИН раз за звонок (сентинел 0.0 в LENGTH_ASKED). Звонок
-            # 18.10.2026 16:14: клиент назвал террасную доску, потом сечение 28×140 — и на
-            # каждый ход получал одно и то же «уточните длину», как будто его не слышат.
-            # Трижды попросил оператора и ушёл. Второй раз не переспрашиваем: пишем как есть.
-            if not it.get("length_mm") and 0.0 not in LENGTH_ASKED[sid]:
-                LENGTH_ASKED[sid].add(0.0)
+            key = _request_key(it)
+            # Длину спрашиваем до ДВУХ раз за звонок, и никогда два вопроса подряд: второй —
+            # только когда по позиции уже прозвучало «записала», а длины в ней всё ещё нет
+            # (звонок 28.11.2026: «нужен брус 140 на 146 м длины» — распознавание отдало
+            # 146 как ширину, Вера трижды сказала «записала», заявка ушла без длины).
+            # Больше двух раз нельзя: звонок 18.10.2026 16:14 — клиент на каждый ход получал
+            # одно и то же «уточните длину», трижды попросил оператора и ушёл.
+            asks = REQUEST_LEN_ASKS[sid]
+            if not it.get("length_mm") and (asks == 0 or (asks == 1 and REQUEST_SAID[sid])):
+                REQUEST_LEN_ASKS[sid] = asks + 1
+                LENGTH_ASKED[sid].add(0.0)   # прежний сентинел: на него смотрят другие ветви
                 known = _said_label(it) or _request_ref(it)
+                if asks:   # спрашиваем во второй раз — не повторяем «поняла» слово в слово
+                    return ("Уточню по длине: три метра или шесть? Без неё менеджер "
+                            "не посчитает.")
                 head = f"Поняла, {known}. " if known else "Поняла. "
                 return (head + "Какая длина нужна — три или шесть метров? Запишу заявку, "
                         "дальше менеджер подскажет по наличию.")
@@ -1721,28 +1806,20 @@ def _product_reply(sid: str, per_item: list[tuple[dict[str, Any], list[dict[str,
             # 18.10.2026 13:42 — клиенту вслух и менеджеру в заявку ушло «10 листов
             # 10 хлыстов шестиметровых», как распознал движок речи.
             label = _request_ref(it) or it.get("text") or "эту позицию"
-            return (f"Записала — {label}. Передам заявку менеджеру, он свяжется и уточнит "
-                    f"по наличию. Что-то ещё?")
+            # Позицию уже подтверждали — второй раз то же самое слово в слово не говорим.
+            if key in REQUEST_SAID[sid]:
+                return f"Эту позицию я уже записала — {label}. Что-то ещё?"
+            REQUEST_SAID[sid].add(key)
+            return (f"Записала — {label}.{_near_size_note(sid, it)} Передам заявку "
+                    f"менеджеру, он свяжется и уточнит по наличию. Что-то ещё?")
         # Точного размера в наличии нет — предлагаем БЛИЖАЙШИЙ по размеру того же типа
         # (раньше брали первый по остатку — мог увести с 45×145 на 50×150).
-        text = (it.get("text") or "").lower()
-        type_tok = text.split()[0] if text else ""
-        # Широкий пул того же типа, чтобы РАНЖИРОВАТЬ по близости размера, а не по остатку
-        # (limit маленький → ближайший размер мог не попасть в выборку и уводил на дальний).
-        pool = list(products)
-        pool += catalog.search_loose(it.get("text") or "", limit=80)
-        seen: set = set()
-        pool = [p for p in pool if not (p.get("id") in seen or seen.add(p.get("id")))]
-        if type_tok:
-            same_type = [p for p in pool if type_tok[:4] in (p.get("name") or "").lower()]
-            pool = same_type or pool
-        pool = _grade_filter(it, pool)  # уважать названный сорт (А/В) в подборе замены
         # Если уже обсуждаем товар того же сечения (STT повторил неточные размеры/старую длину) —
         # держимся ЕГО (клиент уже принял эту замену), а не выбираем заново другой SKU.
         if locked and _dim_distance_core(it, locked) <= 5.0 and not _desc_conflict(it, locked):
             a = locked
         else:
-            a = _nearest_alt(it, pool)
+            a = _nearest_in_catalog(it, products)
         if a:
             qn = catalog._to_num(it.get("quantity_pieces"))
             pk = catalog._to_num(it.get("packs"))
@@ -1799,6 +1876,32 @@ def _product_reply(sid: str, per_item: list[tuple[dict[str, Any], list[dict[str,
     return _present(sid, it, p, asked_avail=asked_avail, asked_price=asked_price)
 
 
+# Ослышки распознавания речи по НАЗВАНИЯМ ПОРОД — там, где подсказать нечему: порода не
+# размер, рядом с ней нет цифр, и движок речи уверенно отдаёт похожее слово из своего
+# словаря. Звонок 28.11.2026 12:24: «Афина вагонка или ольха» — в каталоге 130 позиций
+# вагонки ОСИНЫ и 44 по ольхе, но «Афина» ушла в поиск как порода, ничего не нашлось,
+# Вера ответила «точно такого не вижу», и клиент бросил трубку.
+# Пополнять ТОЛЬКО по журналу звонков: каждая строка — реально услышанное слово, а не
+# догадка. Замена идёт по целому слову, до разбора запроса; в журнал клиентская реплика
+# пишется В ИСХОДНОМ виде, чтобы было видно, что сказал человек и что мы поправили.
+_MISHEARD_SPECIES = {
+    "афина": "осина", "афины": "осины", "афине": "осине",
+    "офина": "осина", "офины": "осины",
+}
+_MISHEARD_RE = re.compile(r"\b(" + "|".join(_MISHEARD_SPECIES) + r")\b", re.IGNORECASE)
+
+
+def _fix_misheard(sid: str, transcript: str) -> str:
+    """Поправить известные ослышки распознавания в реплике клиента (см. _MISHEARD_SPECIES)."""
+    def sub(m: re.Match) -> str:
+        return _MISHEARD_SPECIES[m.group(1).lower()]
+
+    fixed = _MISHEARD_RE.sub(sub, transcript)
+    if fixed != transcript:
+        log.info("sid=%s ослышка исправлена: %r → %r", sid, transcript, fixed)
+    return fixed
+
+
 async def build_reply(session_id: str, transcript: str) -> str:
     """Полный цикл: extract → поиск по каждой позиции → контекст → LLM-ответ.
 
@@ -1851,6 +1954,9 @@ async def build_reply(session_id: str, transcript: str) -> str:
     # уйдёт фолбэком из обёртки, в журнале всё равно будет видно, что клиент сказал
     # (урок 25 плейбука — «наблюдаемая тишина» не должна путаться с настоящей).
     _log_turn(sid, "user", transcript)
+    # Известные ослышки по породам правим ПОСЛЕ журнала и ДО разбора: в журнале остаётся
+    # то, что сказал человек, а искать и отвечать мы идём по исправленному слову.
+    transcript = _fix_misheard(sid, transcript)
     try:
         q = await llm.extract_query(transcript, history=HISTORY[sid][-HISTORY_MAX:])
     except Exception as e:
