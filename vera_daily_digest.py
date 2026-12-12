@@ -46,6 +46,11 @@ DIGEST_PROMPT = """Ты — аналитик качества голосовог
 Строки «[поиск]» показывают, что Вера поняла из реплики и что нашла в каталоге — по ним
 видно, промахнулась она в распознавании, в понимании или в поиске по каталогу.
 
+Строка «КЛИЕНТ ГОВОРИЛ, НЕ РАСПОЗНАНО» — это ход, где человек говорил, а расшифровка
+пришла пустая. Это сбой РАСПОЗНАВАНИЯ или связи, не понимания: не пиши про такие ходы,
+что Вера «не уточнила» или «не дожала» — ей было нечего услышать. Если звонок состоит
+только из таких ходов, так и скажи: клиента не было слышно.
+
 Собери короткий отчёт СТРОГО в этом формате (без лишних заголовков):
 
 🔴 КОСЯКИ
@@ -125,7 +130,8 @@ def render(sessions) -> str:
                         line += f"  (СОРТ НЕ СОВПАЛ: {it['сорт_не_найден']})"
                     out.append(line)
                 continue
-            who = {"user": "Клиент", "assistant": "Вера", "error": "ОШИБКА"}.get(role, str(role))
+            who = {"user": "Клиент", "assistant": "Вера", "error": "ОШИБКА",
+                   "unheard": "КЛИЕНТ ГОВОРИЛ, НЕ РАСПОЗНАНО"}.get(role, str(role))
             out.append(f"{who}: {content}")
         out.append("")
     return "\n".join(out)
@@ -136,6 +142,8 @@ def hard_stats(sessions) -> list[str]:
     misses: list[str] = []      # поиск вернул пусто или только неточное совпадение
     corrections: list[str] = []  # клиент поправлял Веру
     errors = 0
+    unheard = 0                  # ходов, где клиент говорил, а расшифровка пустая
+    unheard_secs: list[float] = []
     for sid, turns in sessions:
         for role, content, d in turns:
             if role == "search":
@@ -157,6 +165,14 @@ def hard_stats(sessions) -> list[str]:
                     corrections.append(f"«{content[:90]}»")
             elif role == "error":
                 errors += 1
+            elif role == "unheard":
+                # Ход, где клиент говорил, а расшифровка пустая. До 11.12.2026 таких
+                # строк в журнале не было вовсе: звонок, целиком прошедший на пустых
+                # ходах, в дайджест не попадал ни одной строкой (9–11.12 — один звонок
+                # в отчёте против пяти живых).
+                unheard += 1
+                secs = d.get("seconds")
+                unheard_secs.append(secs if isinstance(secs, (int, float)) else 0)
     lines = []
     if misses:
         lines.append(f"Промахи поиска: {len(misses)}")
@@ -166,6 +182,10 @@ def hard_stats(sessions) -> list[str]:
         lines += [f"  • {c}" for c in corrections[:5]]
     if errors:
         lines.append(f"Сбоев (нейросеть не ответила): {errors}")
+    if unheard:
+        total = sum(unheard_secs)
+        tail = f" (речи {total:.0f} с)" if total else ""
+        lines.append(f"Клиент говорил, но не распознано: {unheard} ход(ов){tail}")
     return lines
 
 

@@ -75,8 +75,17 @@ def _worth_sending(sid: str, dialog: list[tuple[str, str]]) -> bool:
     """Звонок стоит заявки, если что-то записано ИЛИ клиент реально говорил.
 
     Один ход — это «алло» и сброс: менеджеру такое слать незачем.
+
+    Исключение — просьба соединить с человеком (11.12.2026). Вера на такую просьбу
+    ОБЕЩАЕТ вслух: «передам, что вы просили связаться с отделом кадров — перезвонят
+    завтра с девяти». Звонок 10.12.2026 23:25 состоял ровно из этой одной реплики,
+    порог «две реплики» заявку съел, и обещание никто не выполнил: в «Азбуке» про
+    человека не узнали. Если обещание прозвучало, заявка уходит независимо от длины
+    разговора — шапка «ПРОСИЛ СВЯЗИ С МЕНЕДЖЕРОМ» и адресат в `_render` уже готовы.
     """
     if brain.ORDER.get(sid):
+        return True
+    if brain.MANAGER_REQUEST.get(sid) or brain.TRANSFER_TARGET.get(sid):
         return True
     return sum(1 for role, _ in dialog if role == "user") >= 2
 
@@ -102,6 +111,11 @@ def _render(lead: dict[str, Any]) -> str:
     if lead.get("wants_manager"):
         again = " (просил несколько раз)" if lead["wants_manager"] > 1 else ""
         parts.append(f"❗ ПРОСИЛ СВЯЗИ С МЕНЕДЖЕРОМ{again} — перезвонить в первую очередь")
+        # Кого именно звали — словами клиента (brain.TRANSFER_TARGET). Без этой строки
+        # «соедините с Ириной» и «соедините с отделом кадров» выглядели в заявке
+        # одинаково, и перезванивал кто угодно (звонки 02.12.2026).
+        if lead.get("transfer_target"):
+            parts.append(f"   просил связаться {lead['transfer_target']}")
     parts.append(f"Имя: {lead['name'] or 'не назвал'}")
     parts.append(f"Телефон: {lead['phone'] or 'номер не определился'}")
     if lead["positions"]:
@@ -228,6 +242,7 @@ def snapshot(session_id: str) -> dict[str, Any] | None:
         "positions": positions,
         "total": total,
         "wants_manager": int(brain.MANAGER_REQUEST.get(sid, 0)),
+        "transfer_target": brain.TRANSFER_TARGET.get(sid, ""),
         "_dialog": dialog,
     }
 

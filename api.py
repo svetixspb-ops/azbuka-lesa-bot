@@ -241,6 +241,15 @@ async def handle_voice(request: web.Request) -> web.Response:
         log.exception("STT failed: %s", e)
         return web.json_response({"error": "stt_failed", "detail": str(e)}, status=502)
     if not transcript.strip():
+        # Пустая расшифровка — это НЕ «клиент молчал»: речь была (её отобрал VAD моста),
+        # а разобрать её не удалось. Журналим отдельной ролью `unheard`: роль "user"
+        # тут нельзя — такой ход попал бы и в сводку менеджеру, и в гейт заявки.
+        # Повод (10.12.2026): два звонка из пяти прошли ЦЕЛИКОМ на пустых ходах
+        # (речь 2,0 / 2,5 / 5,9 с) и в журнал диалогов не попали ни строкой — для
+        # дайджеста этих звонков просто не существовало.
+        secs = (len(audio) / (2 * rate)) if (fmt == "lpcm" and rate) else None
+        brain._log_turn(session_id, "unheard", "(речь не распознана)",
+                        **({"seconds": round(secs, 1)} if secs else {}))
         return web.json_response({"transcript": "", "reply": "", "note": "пустая расшифровка"})
     try:
         reply = await brain.build_reply(session_id, transcript)
