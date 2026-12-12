@@ -53,10 +53,81 @@ def get_yml_date() -> str:
 # этим словом в каталоге нет), так что дропать «бруса» безопасно.
 _GENERIC_MODIFIERS = {"обрезная", "обрезной", "необрезная", "бруса"}
 
+# Окна, верандные рамы, стёкла к ним и декоративные заборы склад мерит в САНТИМЕТРАХ
+# («Рама верандная 120х150 см»), и клиент называет их так же — «рама сто двадцать на
+# сто пятьдесят». Числа при этом приезжают в поля *_mm, и сравнение шло 120 мм против
+# 1200 мм в базе (мм там теперь верные, см. CM_TAIL_RE в data_loader). Для этих семейств
+# маленькое число — это сантиметры: окна или рамы 120 мм не бывает, минимальная в
+# каталоге — 30х30 см. Порог 300: ниже него считаем сантиметрами, выше оставляем как мм
+# (клиент мог сказать «метр двадцать» — тогда извлечение уже отдало 1200).
+# Звонок 02.12.2026, 14:00 — та самая потерянная рама 1,2×1,5 м.
+_CM_FAMILY_RE = re.compile(
+    r"\b(окн[оаеуиы]|окон|рам[аыуе]|рамк|веранд|стекл|частокол|палисад)", re.IGNORECASE)
+_CM_MAX_MM = 300.0
+
+
+# Сорт в каталоге лежит в трёх разных местах: поле sort («Э», «А», «В», «Б»), слова
+# «сорт АВ» в названии (доска, планкен, евровагонка) и буквы в кавычках («"А"», «"Э"»).
+# Фильтровать сорт ПОСЛЕ выборки, как делал brain, нельзя: поиск отдаёт только 8 позиций
+# по убыванию остатка, и нужный сорт в них может не попасть. Звонок 02.12.2026, 12:54:
+# клиент просил вагонку сорта «цэ» (латинская C = каталожный «С»), а Вера ответила
+# «сорта С нет, есть А и ШТИЛЬ» — при 53 упаковках «Евровагонка сорт С» на складе
+# (992 и 1102 ₽). Поэтому сорт уходит в SQL, до лимита.
+# На вход ждём КАНОНИЧЕСКИЙ сорт (кириллица, без разделителей) — его готовит
+# brain._canon_grade, он же сводит «цэ»→«С», «а-бэ»→«АВ».
+_GRADE_SQL_RE = re.compile(r"^[АБВСЭ]{1,3}$")
+
+
+def _grade_sql(grade: str) -> tuple[str, list[Any]]:
+    g = (grade or "").strip().upper()
+    if not _GRADE_SQL_RE.match(g):
+        return "", []
+    gl = g.lower()
+    ors = ["UPPER(COALESCE(sort,'')) = ?", "name_lower LIKE ?", "name_lower LIKE ?"]
+    prm: list[Any] = [g, f"%сорт {gl}%", f'%"{gl}"%']
+    if len(g) > 1:  # «Вагонка "Штиль" АВ 13х126мм» — сорт стоит в названии без слова «сорт».
+        ors.append("name_lower LIKE ?")
+        prm.append(f"% {gl} %")   # LIKE матчит строку ЦЕЛИКОМ — без хвостового % не сработает
+    return "(" + " OR ".join(ors) + ")", prm
+
+
+def is_cm_family(text: str | None) -> bool:
+    """Окна, верандные рамы, стёкла к ним, декоративные заборы — их размеры в сантиметрах.
+
+    Один источник правды для каталога, поиска и озвучки (brain): и склад в названиях,
+    и клиент в речи называют эти товары сантиметрами, а не миллиметрами.
+    """
+    return bool(text and _CM_FAMILY_RE.search(text))
+
+
+def _cm_dims(text: str | None, *vals: float | None) -> tuple[float | None, ...]:
+    """Размеры сантиметрового семейства перевести в мм. Остальные вернуть как есть."""
+    if not is_cm_family(text):
+        return vals
+    return tuple(v * 10 if v is not None and 0 < float(v) <= _CM_MAX_MM else v for v in vals)
+
+
+
+# Слова назначения и вежливости: в названиях товаров они ничего не значат, а в поиске
+# работали как фильтр и роняли выдачу в ноль. Звонок 02.12.2026, 13:54: «Окно для веранды
+# нестандартного размера» — строгий поиск дал 0, свободный нашёл 8 деревянных окон, но
+# выбросил ради этого «для», «веранды», «нестандартного», «размера» и пометил выдачу как
+# «точного совпадения нет». Вера прочитала пометку и сказала клиенту, что окон у нас
+# вообще не бывает — при 19 окнах в наличии от 1610 ₽.
+# Выкидываем их ДО поиска: по названию товар всё равно находится остальными словами
+# («дверь для бани» → «дверь» + «бани»), а ложного промаха больше нет.
+_STOP_WORDS_RE = re.compile(
+    r"^(для|под|при|над|без|около|примерно|нужн\w*|надо|хочу|хотел\w*|как(ой|ая|ое|ие)|"
+    r"сколько|стоит|стоимость|цена|цену|цены|можно|пожалуйста|нестандартн\w*|нестандарт|"
+    r"размер\w*|люб(ой|ая|ое|ые|ых)|вообще|типа|вроде|что-то|чего-то|какие-то)$",
+    re.IGNORECASE)
+
 
 def _tokens(text: str) -> list[str]:
-    """Понизим регистр и разобьём по пробелам — для case-insensitive Cyrillic LIKE."""
-    return [t for t in text.lower().split() if t and len(t) >= 3]
+    """Понизим регистр и разобьём по пробелам — для case-insensitive Cyrillic LIKE.
+    Слова назначения («для», «нестандартного размера») отбрасываем — см. _STOP_WORDS_RE."""
+    return [t for t in text.lower().split()
+            if t and len(t) >= 3 and not _STOP_WORDS_RE.match(t)]
 
 
 _VOWELS = "аеёиоуыэюя"
@@ -119,16 +190,31 @@ def search(
     length_mm: float | None = None,
     diameter_mm: float | None = None,
     species: str | None = None,
+    grade: str | None = None,
     available_only: bool = True,
     limit: int = 8,
+    _cm_done: bool = False,
 ) -> list[dict[str, Any]]:
     """Найти товары с graceful fallback: сначала строгий поиск, если 0 — ослабляем
-    фильтры по очереди (порода → длина → дополнительные слова).
+    фильтры по очереди (сорт → порода → длина → дополнительные слова).
+
+    `grade` — канонический сорт из brain._canon_grade («АВ», «ВС», «С», «Э»). Фильтрует
+    в SQL, до лимита выборки (см. _grade_sql). Если с сортом не нашлось ничего — поиск
+    повторяется без сорта, чтобы Вера могла назвать клиенту альтернативу вслух.
+    `_cm_done` — внутренний флаг: размеры сантиметровых семейств уже переведены в мм.
     """
     base: list[str] = ["1=1"]
     base_params: list[Any] = []
     if available_only:
         base.append("available=1 AND count > 0")
+
+    if not _cm_done:
+        thickness_mm, width_mm, length_mm = _cm_dims(text, thickness_mm, width_mm, length_mm)
+
+    grade_cond, grade_params = _grade_sql(grade) if grade else ("", [])
+    if grade_cond:
+        base.append(grade_cond)
+        base_params.extend(grade_params)
 
     tokens = _tokens(text) if text else []
     # выкидываем общие модификаторы — их в названиях обычно нет
@@ -193,8 +279,8 @@ def search(
     # раньше обычной лесенки — швап уже сам прогоняет полную лесенку с токенами.
     if diameter_mm is None and thickness_mm is None and width_mm is not None and length_mm is not None:
         swapped = search(text=text, thickness_mm=width_mm, width_mm=length_mm,
-                         length_mm=None, diameter_mm=None, species=species,
-                         available_only=available_only, limit=limit)
+                         length_mm=None, diameter_mm=None, species=species, grade=grade,
+                         available_only=available_only, limit=limit, _cm_done=True)
         if swapped:
             return swapped
 
@@ -232,6 +318,13 @@ def search(
             results = attempt(*flags, dim_tol=0.25)
             if results:
                 return results
+    # Названного сорта в каталоге нет — отдаём ту же выдачу без фильтра по сорту.
+    # Пустой ответ тут был бы хуже: brain не смог бы ни назвать альтернативу,
+    # ни пометить несовпадение сорта (_mark_grade_mismatch).
+    if grade_cond:
+        return search(text=text, thickness_mm=thickness_mm, width_mm=width_mm,
+                      length_mm=length_mm, diameter_mm=diameter_mm, species=species,
+                      grade=None, available_only=available_only, limit=limit, _cm_done=True)
     return []
 
 
